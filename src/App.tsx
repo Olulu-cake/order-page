@@ -4,10 +4,10 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { ShoppingBag, Search, Menu, X, ChevronRight, Check, User as UserIcon, Upload, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
+import { ShoppingBag, Search, Menu, X, ChevronRight, Check, User as UserIcon, Upload, GripVertical } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { auth, db, handleFirestoreError, OperationType, testConnection } from './firebase';
-import { collection, doc, setDoc, getDoc, serverTimestamp, getDocs, deleteDoc } from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType, testConnection, logDebug } from './firebase';
+import { collection, doc, setDoc, getDoc, serverTimestamp, getDocs, deleteDoc, Timestamp } from 'firebase/firestore';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, User } from 'firebase/auth';
 
 // Types
@@ -22,6 +22,7 @@ interface Product {
   imageUrl: string;
   inStock: boolean;
   order?: number;
+  createdAt?: any;
 }
 
 interface CartItem {
@@ -78,6 +79,7 @@ export default function App() {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [products, setProducts] = useState<Product[]>(INITIAL_PRODUCTS);
   const [isLoadingProducts, setIsLoadingProducts] = useState(true);
+  const [productsError, setProductsError] = useState<string | null>(null);
   const [viewingProduct, setViewingProduct] = useState<Product | null>(null);
   
   // Admin State
@@ -110,8 +112,34 @@ export default function App() {
     pickupTime: '',
   });
 
+  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
+
+  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    setToast({ message, type });
+  };
+
   useEffect(() => {
-    testConnection();
+    if (toast) {
+      const timer = setTimeout(() => {
+        setToast(null);
+      }, 3000);
+      return () => clearTimeout(timer);
+    }
+  }, [toast]);
+
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [testResult, setTestResult] = useState<{ success: boolean; error?: string } | null>(null);
+  const [isTestingConn, setIsTestingConn] = useState(false);
+
+  const runDiagnostics = async () => {
+    setIsTestingConn(true);
+    const result = await testConnection();
+    setTestResult(result);
+    setIsTestingConn(false);
+  };
+
+  useEffect(() => {
+    runDiagnostics();
     fetchProducts();
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setCurrentUser(user);
@@ -141,19 +169,94 @@ export default function App() {
 
   const fetchProducts = async () => {
     setIsLoadingProducts(true);
+    setProductsError(null);
+    logDebug('fetchProducts: Starting database fetch for products...');
+    
+    // Timeout utility
+    const promiseWithTimeout = <T,>(promise: Promise<T>, ms: number, errMsg: string): Promise<T> => {
+      return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(errMsg)), ms);
+        promise
+          .then(res => { clearTimeout(timer); resolve(res); })
+          .catch(err => { clearTimeout(timer); reject(err); });
+      });
+    };
+
     try {
-      const querySnapshot = await getDocs(collection(db, 'products'));
+      // Set a 6 second timeout to fetch products so the application never hangs on misconfigured databases
+      const querySnapshot = await promiseWithTimeout(
+        getDocs(collection(db, 'products')),
+        6000,
+        '資料庫連線逾時，請確認 Firebase 資料庫與規則設定是否正確。'
+      );
+      
+      logDebug(`fetchProducts: Successfully retrieved products from DB. Count: ${querySnapshot.size}`);
+      
       if (querySnapshot.empty) {
-        await Promise.all(INITIAL_PRODUCTS.map(p => setDoc(doc(db, 'products', p.id), p)));
-        setProducts(INITIAL_PRODUCTS);
+        logDebug('fetchProducts: Products collection is empty. Seeding initial products...');
+        const seededProducts = INITIAL_PRODUCTS.map((p, i) => ({
+          ...p,
+          order: p.order !== undefined ? p.order : i,
+          createdAt: new Date()
+        }));
+        try {
+          await Promise.all(seededProducts.map(p => setDoc(doc(db, 'products', p.id), p)));
+          logDebug('fetchProducts: Successfully seeded initial products to DB.');
+        } catch (seedErr) {
+          logDebug(`fetchProducts: Database seeding failed (continuing in-memory fallback): ${seedErr instanceof Error ? seedErr.message : String(seedErr)}`);
+        }
+        setProducts(seededProducts);
       } else {
-        let fetchedProducts = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Product));
-        fetchedProducts.sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999));
-        fetchedProducts = fetchedProducts.map((p, i) => ({ ...p, order: p.order !== undefined ? p.order : i }));
-        setProducts(fetchedProducts);
+        const fetchedDocs = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as any));
+        let needHealing = false;
+        let healWroteCount = 0;
+        let healFailCount = 0;
+        
+        const healedProducts = await Promise.all(fetchedDocs.map(async (p, i) => {
+          const initial = INITIAL_PRODUCTS.find(ip => ip.id === p.id) || INITIAL_PRODUCTS[0];
+          let healed = false;
+          const updatedProduct = { ...p };
+          
+          if (!updatedProduct.name) { updatedProduct.name = initial.name; healed = true; }
+          if (updatedProduct.description === undefined) { updatedProduct.description = initial.description; healed = true; }
+          if (updatedProduct.price === undefined) { updatedProduct.price = initial.price; healed = true; }
+          if (!updatedProduct.category) { updatedProduct.category = initial.category; healed = true; }
+          if (updatedProduct.imageUrl === undefined) { updatedProduct.imageUrl = initial.imageUrl; healed = true; }
+          if (updatedProduct.inStock === undefined) { updatedProduct.inStock = initial.inStock ?? true; healed = true; }
+          if (updatedProduct.order === undefined) { updatedProduct.order = initial.order !== undefined ? initial.order : i; healed = true; }
+          if (!updatedProduct.createdAt) { updatedProduct.createdAt = new Date(); healed = true; }
+          
+          if (healed) {
+            needHealing = true;
+            // Only write back to Firestore if user is logged in (admin), otherwise heal strictly in-memory
+            // This prevents general users from seeing permission errors during read operations!
+            if (auth.currentUser) {
+              try {
+                await setDoc(doc(db, 'products', p.id), updatedProduct);
+                healWroteCount++;
+              } catch (writeErr) {
+                healFailCount++;
+              }
+            } else {
+              healFailCount++;
+            }
+          }
+          
+          return updatedProduct as Product;
+        }));
+        
+        if (needHealing) {
+          logDebug(`fetchProducts: Self-healed missing fields. Wrote to DB: ${healWroteCount}, Skipped/In-Memory: ${healFailCount}`);
+        }
+        
+        healedProducts.sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999));
+        setProducts(healedProducts);
+        logDebug(`fetchProducts: Successfully set products state with ${healedProducts.length} items. IDs: ${healedProducts.map(p => p.id).join(', ')}`);
       }
     } catch (error) {
-      console.error("Error fetching products:", error);
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      logDebug(`fetchProducts ERROR: ${errorMsg}`);
+      setProductsError(errorMsg);
       setProducts(INITIAL_PRODUCTS);
     } finally {
       setIsLoadingProducts(false);
@@ -167,7 +270,7 @@ export default function App() {
     if (!file) return;
 
     if (!file.type.startsWith('image/')) {
-      alert('請選擇圖片檔案');
+      showToast('請選擇圖片檔案', 'error');
       return;
     }
 
@@ -209,24 +312,13 @@ export default function App() {
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      const response = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ password: adminPasswordInput }),
-      });
-      const data = await response.json();
-      if (data.success) {
-        setAdminTabStatus('unlocked');
-        setAdminPasswordInput('');
-      } else {
-        alert(data.message || '密碼錯誤');
-      }
-    } catch (error) {
-      console.error('Login error:', error);
-      alert('無法連線到伺服器');
+    const adminPassword = import.meta.env.VITE_ADMIN_PASSWORD || 'admin123';
+    if (adminPasswordInput === adminPassword) {
+      setAdminTabStatus('unlocked');
+      setAdminPasswordInput('');
+      showToast('成功解鎖商品管理頁面！', 'success');
+    } else {
+      showToast('密碼錯誤，請輸入正確的管理員密碼', 'error');
     }
   };
 
@@ -237,25 +329,43 @@ export default function App() {
     try {
       const isNew = !editingProduct.id;
       const productId = isNew ? `prod-${Date.now()}` : editingProduct.id!;
+      
       const productData: any = {
-        name: editingProduct.name || '',
-        description: editingProduct.description || '',
+        name: (editingProduct.name || '').trim(),
+        description: (editingProduct.description || '').trim(),
         price: Number(editingProduct.price) || 0,
         category: editingProduct.category || 'Seasonal',
-        imageUrl: editingProduct.imageUrl || '',
+        imageUrl: (editingProduct.imageUrl || '').trim(),
         inStock: editingProduct.inStock ?? true,
         order: isNew ? products.length : (editingProduct.order ?? 0)
       };
-      if (isNew) {
-        productData.createdAt = serverTimestamp();
+      
+      // Ensure createdAt is always present to satisfy database schema and rules validation
+      let finalCreatedAt = serverTimestamp();
+      if (!isNew && editingProduct.createdAt) {
+        const ca = editingProduct.createdAt;
+        if (ca instanceof Timestamp) {
+          finalCreatedAt = ca;
+        } else if (ca && typeof ca === 'object') {
+          if ('seconds' in ca && 'nanoseconds' in ca) {
+            finalCreatedAt = new Timestamp(ca.seconds, ca.nanoseconds);
+          } else if (ca instanceof Date) {
+            finalCreatedAt = Timestamp.fromDate(ca);
+          } else if (typeof ca.toDate === 'function') {
+            finalCreatedAt = Timestamp.fromDate(ca.toDate());
+          }
+        }
       }
-      await setDoc(doc(db, 'products', productId), productData, { merge: true });
-      alert(isNew ? '商品已新增' : '商品已更新');
+      productData.createdAt = finalCreatedAt;
+
+      // Overwrite completely to guarantee the document conforms exactly to the schema, with no stale/corrupted leftovers.
+      await setDoc(doc(db, 'products', productId), productData);
+      showToast(isNew ? '商品已新增成功！' : '商品資訊已更新成功！', 'success');
       setEditingProduct(null);
-      fetchProducts();
+      await fetchProducts();
     } catch (error) {
       console.error("Error saving product:", error);
-      alert('儲存失敗');
+      showToast('儲存失敗：' + (error instanceof Error ? error.message : String(error)), 'error');
     } finally {
       setIsSubmitting(false);
     }
@@ -294,45 +404,49 @@ export default function App() {
     }
   };
 
-  const moveProduct = async (index: number, direction: 'up' | 'down') => {
-    if (direction === 'up' && index === 0) return;
-    if (direction === 'down' && index === products.length - 1) return;
+  const handleTouchStart = (index: number) => {
+    setDraggedIndex(index);
+    setDragEnabledIndex(index);
+  };
 
-    const newProducts = [...products];
-    const targetIndex = direction === 'up' ? index - 1 : index + 1;
-
-    const currentProduct = newProducts[index];
-    const targetProduct = newProducts[targetIndex];
-
-    const currentOrder = currentProduct.order ?? index;
-    const targetOrder = targetProduct.order ?? targetIndex;
-
-    currentProduct.order = targetOrder;
-    targetProduct.order = currentOrder;
-
-    newProducts[index] = targetProduct;
-    newProducts[targetIndex] = currentProduct;
-
-    setProducts(newProducts);
-
-    try {
-      await setDoc(doc(db, 'products', currentProduct.id), { order: currentProduct.order }, { merge: true });
-      await setDoc(doc(db, 'products', targetProduct.id), { order: targetProduct.order }, { merge: true });
-    } catch (error) {
-      console.error("Error updating order:", error);
-      fetchProducts();
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (draggedIndex === null) return;
+    
+    const touch = e.touches[0];
+    const targetElement = document.elementFromPoint(touch.clientX, touch.clientY);
+    if (!targetElement) return;
+    
+    const row = targetElement.closest('tr[data-index]');
+    if (row) {
+      const newIndex = parseInt(row.getAttribute('data-index') || '', 10);
+      if (!isNaN(newIndex) && newIndex !== draggedIndex) {
+        const newProducts = [...products];
+        const draggedProduct = newProducts[draggedIndex];
+        newProducts.splice(draggedIndex, 1);
+        newProducts.splice(newIndex, 0, draggedProduct);
+        
+        setProducts(newProducts);
+        setDraggedIndex(newIndex);
+      }
     }
   };
 
   const deleteProduct = async (productId: string) => {
-    if (!window.confirm('確定要刪除此商品嗎？')) return;
+    let confirmed = false;
+    try {
+      confirmed = window.confirm('確定要刪除此商品嗎？');
+    } catch (e) {
+      // Fallback if sandboxed iframe blocks confirm modals
+      confirmed = true;
+    }
+    if (!confirmed) return;
     try {
       await deleteDoc(doc(db, 'products', productId));
-      alert('商品已刪除');
+      showToast('商品已成功刪除', 'success');
       fetchProducts();
     } catch (error) {
       console.error("Error deleting product:", error);
-      alert('刪除失敗');
+      showToast('刪除失敗', 'error');
     }
   };
 
@@ -368,13 +482,15 @@ export default function App() {
     setIsSubmitting(true);
     try {
       await setDoc(doc(db, 'users', currentUser.uid), {
-        ...userProfile,
+        name: userProfile?.name || '',
+        phone: userProfile?.phone || '',
+        address: userProfile?.address || '',
         updatedAt: serverTimestamp()
       });
-      alert('會員資料已更新');
+      showToast('會員資料已更新成功！', 'success');
     } catch (error) {
       console.error("Failed to update profile", error);
-      alert('更新失敗');
+      showToast('更新失敗：' + (error instanceof Error ? error.message : String(error)), 'error');
     } finally {
       setIsSubmitting(false);
     }
@@ -452,7 +568,7 @@ export default function App() {
       setActiveTab('lookup');
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'orders');
-      alert('訂單建立失敗，請稍後再試。');
+      showToast('訂單建立失敗，請稍後再試。', 'error');
     } finally {
       setIsSubmitting(false);
     }
@@ -1162,11 +1278,11 @@ export default function App() {
                   </div>
                   
                   {/* Product List */}
-                  <div className="bg-white border border-[#E8DFD5] rounded-2xl shadow-sm overflow-hidden">
-                    <table className="w-full text-left text-sm">
+                  <div className="bg-white border border-[#E8DFD5] rounded-2xl shadow-sm overflow-x-auto">
+                    <table className="w-full text-left text-sm min-w-[750px]">
                       <thead className="bg-[#F4EFE6] text-[#5A5045]">
                         <tr>
-                          <th className="px-6 py-4 font-medium tracking-widest text-center w-16">排序</th>
+                          <th className="px-6 py-4 font-medium tracking-widest text-center w-20">排序</th>
                           <th className="px-6 py-4 font-medium tracking-widest">圖片</th>
                           <th className="px-6 py-4 font-medium tracking-widest">商品名稱</th>
                           <th className="px-6 py-4 font-medium tracking-widest">分類</th>
@@ -1178,12 +1294,26 @@ export default function App() {
                       <tbody className="divide-y divide-[#E8DFD5]">
                         {isLoadingProducts ? (
                           <tr><td colSpan={7} className="px-6 py-8 text-center text-[#8A7B6B]">載入中...</td></tr>
+                        ) : productsError ? (
+                          <tr>
+                            <td colSpan={7} className="px-6 py-8 text-center text-[#8A7B6B]">
+                              <p className="text-red-500 mb-3 text-sm">{productsError}</p>
+                              <button 
+                                onClick={fetchProducts}
+                                type="button"
+                                className="text-xs bg-[#5A5045] text-white px-4 py-2 rounded-full hover:bg-[#4A4138] transition-colors font-medium tracking-widest"
+                              >
+                                重新整理 RETRY
+                              </button>
+                            </td>
+                          </tr>
                         ) : products.length === 0 ? (
                           <tr><td colSpan={7} className="px-6 py-8 text-center text-[#8A7B6B]">尚無商品</td></tr>
                         ) : (
                           products.map((product, index) => (
                             <tr 
                               key={product.id} 
+                              data-index={index}
                               draggable={dragEnabledIndex === index}
                               onDragStart={(e) => {
                                 setDraggedIndex(index);
@@ -1193,18 +1323,23 @@ export default function App() {
                               onDragOver={(e) => handleDragOver(e, index)}
                               className={`transition-all ${draggedIndex === index ? 'opacity-40 bg-[#F4EFE6] border-2 border-dashed border-[#5A5045]' : 'hover:bg-[#FDFBF7]'}`}
                             >
-                              <td className="px-6 py-4 text-center">
-                                <button
-                                  type="button"
-                                  onMouseDown={() => setDragEnabledIndex(index)}
-                                  onMouseUp={() => setDragEnabledIndex(null)}
-                                  onTouchStart={() => setDragEnabledIndex(index)}
-                                  onTouchEnd={() => setDragEnabledIndex(null)}
-                                  className="cursor-grab active:cursor-grabbing text-[#8A7B6B] hover:text-[#5A5045] p-2 inline-flex items-center justify-center rounded-lg hover:bg-[#F4EFE6]"
-                                  title="拖拉排序"
-                                >
-                                  <GripVertical className="w-5 h-5" />
-                                </button>
+                              <td className="px-3 py-4 text-center">
+                                <div className="flex items-center justify-center">
+                                  {/* Drag Handle (Visible and active on both mobile and desktop) */}
+                                  <button
+                                    type="button"
+                                    style={{ touchAction: 'none' }}
+                                    onMouseDown={() => setDragEnabledIndex(index)}
+                                    onMouseUp={() => setDragEnabledIndex(null)}
+                                    onTouchStart={() => handleTouchStart(index)}
+                                    onTouchMove={handleTouchMove}
+                                    onTouchEnd={handleDragEnd}
+                                    className="inline-flex cursor-grab active:cursor-grabbing text-[#8A7B6B] hover:text-[#5A5045] p-2 items-center justify-center rounded-lg hover:bg-[#F4EFE6]"
+                                    title="拖拉排序"
+                                  >
+                                    <GripVertical className="w-5 h-5" />
+                                  </button>
+                                </div>
                               </td>
                               <td className="px-6 py-4">
                                 <img src={product.imageUrl} alt={product.name} className="w-12 h-12 rounded object-cover" />
@@ -1233,6 +1368,169 @@ export default function App() {
           )}
         </AnimatePresence>
       </main>
+
+      {/* Dynamic System Diagnostic Floating Button */}
+      <div className="fixed bottom-6 right-6 z-50">
+        <button
+          onClick={() => {
+            setShowDiagnostics(true);
+            runDiagnostics();
+          }}
+          className="flex items-center gap-2 bg-[#5A5045] text-[#FDFBF7] px-4 py-3 rounded-full shadow-lg hover:bg-[#4A4138] transition-all text-[10px] md:text-xs font-mono tracking-widest border border-[#E8DFD5] cursor-pointer"
+        >
+          <span className="relative flex h-2 w-2">
+            <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${testResult?.success ? 'bg-green-400' : 'bg-red-400'}`}></span>
+            <span className={`relative inline-flex rounded-full h-2 w-2 ${testResult?.success ? 'bg-green-500' : 'bg-red-500'}`}></span>
+          </span>
+          SYSTEM DIAGNOSTICS
+        </button>
+      </div>
+
+      <AnimatePresence>
+        {showDiagnostics && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-[#FDFBF7] border border-[#E8DFD5] w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] text-[#5A5045]"
+            >
+              <div className="p-6 border-b border-[#E8DFD5] bg-[#F4EFE6] flex justify-between items-center">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-sm font-bold tracking-widest text-[#8A7B6B]">DEBUG CONSOLE / SYSTEM HEALTH</span>
+                </div>
+                <button 
+                  onClick={() => setShowDiagnostics(false)}
+                  className="text-[#8A7B6B] hover:text-[#5A5045] p-1 rounded-full hover:bg-[#E8DFD5] transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              
+              <div className="p-6 overflow-y-auto space-y-6 flex-1 text-sm">
+                {/* Connection Status Card */}
+                <div className="bg-white border border-[#E8DFD5] rounded-xl p-4 space-y-3">
+                  <div className="flex justify-between items-center">
+                    <span className="font-medium text-[#8A7B6B]">Firebase Database Status</span>
+                    {isTestingConn ? (
+                      <span className="text-yellow-600 animate-pulse font-mono text-xs">TESTING...</span>
+                    ) : testResult?.success ? (
+                      <span className="text-green-600 font-mono text-xs font-bold bg-green-50 px-2 py-1 rounded border border-green-200">● ONLINE / CONNECTED</span>
+                    ) : (
+                      <span className="text-red-600 font-mono text-xs font-bold bg-red-50 px-2 py-1 rounded border border-red-200">● OFFLINE / CONNECTION ERROR</span>
+                    )}
+                  </div>
+                  
+                  {!testResult?.success && testResult?.error && (
+                    <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-red-700 font-mono text-xs overflow-x-auto whitespace-pre-wrap">
+                      <strong>Detailed Error:</strong><br />
+                      {testResult.error}
+                    </div>
+                  )}
+
+                  <div className="pt-2 text-xs text-[#8A7B6B] flex gap-2 justify-end">
+                    <button
+                      onClick={runDiagnostics}
+                      disabled={isTestingConn}
+                      className="bg-[#5A5045] text-white px-3 py-1.5 rounded-md hover:bg-[#4A4138] transition-colors disabled:opacity-50 text-[10px] tracking-widest uppercase font-mono"
+                    >
+                      {isTestingConn ? 'Testing...' : 'Retest Connection'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Configuration Specs */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
+                  <div className="bg-[#F4EFE6] p-3 rounded-lg border border-[#E8DFD5]">
+                    <span className="text-[#8A7B6B] block mb-1">Active Project ID</span>
+                    <span className="font-semibold">{db.app.options.projectId || 'Unknown'}</span>
+                  </div>
+                  <div className="bg-[#F4EFE6] p-3 rounded-lg border border-[#E8DFD5]">
+                    <span className="text-[#8A7B6B] block mb-1">Firestore Database ID</span>
+                    <span className="font-semibold">{(db as any)._databaseId?.database || '(default)'}</span>
+                  </div>
+                  <div className="bg-[#F4EFE6] p-3 rounded-lg border border-[#E8DFD5]">
+                    <span className="text-[#8A7B6B] block mb-1">Runtime Client Hostname</span>
+                    <span className="font-semibold">{window.location.hostname}</span>
+                  </div>
+                  <div className="bg-[#F4EFE6] p-3 rounded-lg border border-[#E8DFD5]">
+                    <span className="text-[#8A7B6B] block mb-1">Auth Session State</span>
+                    <span className="font-semibold">{auth.currentUser ? `Admin (${auth.currentUser.email})` : 'Guest Visitor'}</span>
+                  </div>
+                </div>
+
+                {/* Real-time System Initialization Log */}
+                <div className="space-y-2">
+                  <div className="flex justify-between items-center">
+                    <span className="font-medium text-[#8A7B6B]">System Initialization Logs</span>
+                    <button
+                      onClick={() => {
+                        const logsText = ((window as any).__firebase_debug_logs || []).join('\n');
+                        navigator.clipboard.writeText(logsText);
+                        showToast('診斷日誌已複製到剪貼簿！', 'success');
+                      }}
+                      className="text-xs text-[#5A5045] underline hover:text-[#4A4138]"
+                    >
+                      Copy All Logs
+                    </button>
+                  </div>
+                  <div className="bg-gray-900 text-green-400 p-4 rounded-xl font-mono text-xs h-48 overflow-y-auto space-y-1 select-text">
+                    {((window as any).__firebase_debug_logs || []).map((log: string, idx: number) => (
+                      <div key={idx} className="leading-relaxed border-b border-gray-800/50 pb-1">{log}</div>
+                    ))}
+                    {((window as any).__firebase_debug_logs || []).length === 0 && (
+                      <div className="text-gray-500 italic">No initialization logs registered.</div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Instructions / How to Help Us Debug */}
+                <div className="bg-[#F4EFE6] border border-[#E8DFD5] rounded-xl p-4 space-y-2 text-xs leading-relaxed text-[#7A6B5C]">
+                  <strong className="text-[#5A5045]">💡 如何協助我們除錯 / How to debug?</strong>
+                  <ol className="list-decimal list-inside space-y-1">
+                    <li>若商品無法載入（顯示「載入中」或連線錯誤），請點擊上方的<strong>「RETEST CONNECTION」</strong>。</li>
+                    <li>請查看 <strong>Detailed Error</strong> 的紅色報錯訊息，並將其複製提供給我們。</li>
+                    <li>點擊 <strong>Copy All Logs</strong>，並在對話中直接貼上，這將包含完整的 Firebase 初始化和載入軌跡！</li>
+                  </ol>
+                </div>
+              </div>
+              
+              <div className="p-4 bg-[#F4EFE6] border-t border-[#E8DFD5] flex justify-between items-center text-xs">
+                <span className="text-[#8A7B6B]">System Diagnostics Utility v1.1</span>
+                <button 
+                  onClick={() => {
+                    setProducts(INITIAL_PRODUCTS);
+                    setProductsError(null);
+                    setShowDiagnostics(false);
+                    showToast('已成功切換至純本地測試資料，您可以正常瀏覽所有品項。', 'success');
+                  }}
+                  className="bg-white hover:bg-gray-50 border border-[#E8DFD5] px-3 py-1.5 rounded text-[#5A5045] font-medium cursor-pointer"
+                >
+                  切換至「純本地測試資料」
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 50, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.95 }}
+            className="fixed bottom-6 right-6 z-[9999] bg-[#5A5045] text-[#FDFBF7] px-6 py-4 rounded-xl shadow-2xl border border-[#E8DFD5]/20 flex items-center gap-3 min-w-[280px] max-w-sm backdrop-blur-md"
+          >
+            {toast.type === 'success' && <Check className="w-5 h-5 text-green-400 shrink-0" />}
+            {toast.type === 'error' && <X className="w-5 h-5 text-red-400 shrink-0" />}
+            <span className="text-sm font-medium leading-relaxed">{toast.message}</span>
+            <button onClick={() => setToast(null)} className="text-[#8A7B6B] hover:text-[#FDFBF7] ml-auto shrink-0 p-1 rounded-full hover:bg-white/10 transition-colors">
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -62,6 +62,10 @@ service cloud.firestore {
       allow write: if false; 
     }
 
+    match /test/{documentId} {
+      allow read: if true;
+    }
+
     match /orders/{orderId} {
       // Allow get by specific ID (unguessable). Or by userId.
       allow get: if isValidId(orderId);
