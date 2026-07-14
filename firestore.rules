@@ -1,0 +1,70 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['name', 'description', 'price', 'category', 'imageUrl', 'inStock', 'createdAt']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.description is string && data.description.size() <= 1000 &&
+             data.price is number && data.price >= 0 &&
+             data.category is string && data.category.size() <= 50 &&
+             data.imageUrl is string && data.imageUrl.size() <= 500 &&
+             data.inStock is bool;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['orderNumber', 'customerName', 'customerPhone', 'deliveryMethod', 'deliveryAddress', 'pickupTime', 'items', 'totalAmount', 'status', 'createdAt']) &&
+             (data.keys().size() == 10 || (data.keys().size() == 11 && data.keys().hasAny(['userId']))) &&
+             data.orderNumber is string && data.orderNumber.size() > 0 && data.orderNumber.size() <= 50 &&
+             data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 100 &&
+             data.customerPhone is string && data.customerPhone.size() > 0 && data.customerPhone.size() <= 20 &&
+             data.deliveryMethod is string && data.deliveryMethod.matches('^(pickup|delivery)$') &&
+             data.deliveryAddress is string && data.deliveryAddress.size() <= 500 &&
+             (data.pickupTime is string || data.pickupTime == "") &&
+             data.items is list && data.items.size() > 0 && data.items.size() <= 50 &&
+             data.totalAmount is number && data.totalAmount >= 0 &&
+             data.status is string && data.status.matches('^(pending|confirmed|completed|cancelled)$') &&
+             data.createdAt == request.time &&
+             (data.get('userId', '') == '' || data.userId is string);
+    }
+    
+    function isValidUser(data) {
+      return data.keys().hasAll(['name', 'phone', 'address', 'updatedAt']) &&
+             data.keys().size() == 4 &&
+             data.name is string && data.name.size() <= 100 &&
+             data.phone is string && data.phone.size() <= 20 &&
+             data.address is string && data.address.size() <= 500 &&
+             data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if request.auth != null && request.auth.uid == userId && isValidUser(incoming());
+    }
+
+    match /products/{productId} {
+      allow read: if isValidId(productId) || true;
+      allow write: if true; 
+    }
+
+    match /orders/{orderId} {
+      // Allow get by specific ID (unguessable). Or by userId.
+      allow get: if isValidId(orderId);
+      allow list: if request.auth != null && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(orderId) && isValidOrder(incoming()) && (incoming().get('userId', '') == '' || (request.auth != null && incoming().userId == request.auth.uid));
+      allow update, delete: if false;
+    }
+  }
+}

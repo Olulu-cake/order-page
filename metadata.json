@@ -1,0 +1,8 @@
+{
+  "name": "O'lulu CakeArt",
+  "description": "法式優雅風格的甜點訂購網站，提供經典蛋糕、馬卡龍與季節限定品項。支援自取與宅配，並包含訂單進度查詢功能。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

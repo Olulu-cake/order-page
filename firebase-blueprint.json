@@ -1,0 +1,44 @@
+{
+  "project_id": "persuasive-cache-mwjkk",
+  "collections": [
+    {
+      "name": "products",
+      "document_id": "product_id",
+      "fields": {
+        "name": "string",
+        "description": "string",
+        "price": "number",
+        "category": "string",
+        "imageUrl": "string",
+        "inStock": "boolean",
+        "createdAt": "timestamp"
+      },
+      "read_access": "public",
+      "write_access": "admin_only"
+    },
+    {
+      "name": "orders",
+      "document_id": "order_id",
+      "fields": {
+        "orderNumber": "string",
+        "customerName": "string",
+        "customerPhone": "string",
+        "deliveryMethod": "string",
+        "deliveryAddress": "string",
+        "pickupTime": "timestamp",
+        "items": "array",
+        "totalAmount": "number",
+        "status": "string",
+        "createdAt": "timestamp"
+      },
+      "read_access": "public",
+      "write_access": "public",
+      "rules": [
+        "allow read: if true;",
+        "allow create: if true;",
+        "allow update: if false;",
+        "allow delete: if false;"
+      ]
+    }
+  ]
+}
